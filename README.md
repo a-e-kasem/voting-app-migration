@@ -1,40 +1,57 @@
 # Voting App on Kubernetes
 
-I deployed [Docker’s Example Voting App](https://github.com/dockersamples/example-voting-app) on a local **kind** cluster. This repository contains my Kubernetes manifests, deployment steps and [troubleshooting notes](TROUBLESHOOTING.md). The application images come from Docker Samples.
+Visitors choose between two options and watch the totals update live. A visitor who changes their vote in the same browser still counts once.
 
-Changing a vote exercised both frontends, the queue, the worker and the database. Testing through Ingress exposed a Socket.IO problem that I could not reproduce with a port-forward to a single Result pod.
+I deployed the existing images from [Docker’s Example Voting App](https://github.com/dockersamples/example-voting-app) on a local **kind** cluster. I wrote the Kubernetes manifests, configured routing and storage, and traced votes from the browser to PostgreSQL.
 
-## Architecture
+[Run locally](#run-locally) · [Verify a vote](#verify-the-behavior) · [Test Ingress](#test-ingress) · [Troubleshooting](TROUBLESHOOTING.md)
+
+## What I verified
+
+| Test | Observed result |
+| --- | --- |
+| Changed my vote in the same browser | The worker processed multiple events. PostgreSQL kept one row for my voter ID with the latest choice. |
+| Replaced the PostgreSQL pod | The pod name changed. The voter ID and choice stayed the same on the 1 GiB persistent volume. |
+| Tested live results through Ingress | After an Ingress update, results refreshed automatically with two Result replicas running. |
+
+The lab ran **5 Deployments, 7 ready pods and 4 ClusterIP Services** in the [`voting-app` namespace](namespace.yaml).
+
+## How a vote travels
 
 ```mermaid
 flowchart TD
-    Browser["Browser"] --> Edge["NGINX Ingress"]
-    Edge -->|"vote.voting.test"| Vote["vote-svc · 2 Vote pods"]
-    Edge -->|"result.voting.test"| Result["result-svc · 2 Result pods"]
-    Vote -->|"Enqueue"| Redis["redis · Redis queue"]
-    Redis -->|"Votes pulled by worker"| Worker["Worker · 1 pod"]
-    Worker -->|"Write or update"| DB["db · PostgreSQL"]
+    Browser["Browser"] --> Ingress["NGINX Ingress"]
+    Ingress -->|"vote.voting.test"| Vote["Vote · 2 pods"]
+    Ingress -->|"result.voting.test"| Result["Result · 2 pods"]
+    Vote -->|"Queue vote"| Redis["Redis"]
+    Redis -->|"Worker pulls vote"| Worker["Worker"]
+    Worker -->|"Insert or update"| DB["PostgreSQL"]
     Result -->|"Read totals"| DB
-    DB --- PVC["postgres-pvc · 1 GiB"]
+    DB --- Volume["postgres-pvc · 1 GiB"]
 ```
 
-The arrows show the application flow. The worker initiates both of its connections and needs no inbound Service.
+The [worker](worker.yaml) connects to [Redis](redis.yaml) and PostgreSQL, so it needs no inbound Service. Result reads totals from PostgreSQL and sends updates to the browser over Socket.IO.
 
-| Workload | Replicas | ClusterIP Service | Purpose |
-| --- | ---: | --- | --- |
-| Vote | 2 | `vote-svc:80` | Accept a choice and enqueue it |
-| Redis | 1 | `redis:6379` | Hold pending votes in memory |
-| Worker | 1 | — | Consume votes and update a row per voter |
-| PostgreSQL | 1 | `db:5432` | Store votes on a persistent volume |
-| Result | 2 | `result-svc:80` | Read totals and update the browser through Socket.IO |
+## Deployment decisions
+
+| Decision | Reason |
+| --- | --- |
+| [Two Ingress hosts](ingress.yaml) | The brief asked for `/vote` and `/result` on one host. After `/vote` returned 404, I gave each app its own host at `/` to preserve asset URLs and `/socket.io/`. This changes the two requested URLs. |
+| [Redis](redis-svc.yaml) and [database](postgres-svc.yaml) Service names | The clients look up `redis` and `db`. The worker kept logging `Waiting for db` until I resolved both [DNS and authentication failures](TROUBLESHOOTING.md#worker-keeps-printing-waiting-for-db). |
+| [ConfigMap](configmap.yaml) and [Secret template](secret.example.yaml) | Vote reads its labels at startup, so I rolled out the pods after a label change. PostgreSQL gets its initial credentials from a local Secret. |
+| [Vote](vote.yaml) and [Result](result.yaml) probes | Readiness and liveness check HTTP responses on `/`. The [Socket.IO issue](TROUBLESHOOTING.md#results-page-is-blank-with-two-replicas) showed why I also needed a browser test. |
+| [Persistent storage](postgres-pvc.yaml) | A new [PostgreSQL pod](postgres.yaml) mounts the same volume as its predecessor. Redis holds pending votes in memory. |
 
 ## Run locally
 
-Use a disposable cluster with Docker, [kind](https://kind.sigs.k8s.io/) and a compatible `kubectl`. Run from the repository root. The original lab used kind v0.30.0 and Kubernetes v1.34.0. The sample image tags can change.
+Use Docker, Git, [kind](https://kind.sigs.k8s.io/) and `kubectl`. Run these commands from the repository root. The lab used Kubernetes v1.34.0. Image tags can change between runs.
 
-### 1. Select the cluster
+<details>
+<summary><strong>Set up kind, prepare the Secret and deploy the workloads</strong></summary>
 
-For a fresh lab, run the first command once. Skip it if the cluster already exists.
+### 1. Select the lab cluster
+
+Create the cluster once. Skip this command if `voting-cluster` already exists.
 
 ```bash
 kind create cluster --name voting-cluster
@@ -44,14 +61,13 @@ kind create cluster --name voting-cluster
 kubectl config use-context kind-voting-cluster
 kubectl get nodes
 kubectl get storageclass standard
-kubectl apply -f namespace.yaml
 ```
 
-Check that the node is Ready and the `standard` StorageClass exists.
+Continue when the context is `kind-voting-cluster`, the node is Ready and the `standard` StorageClass exists.
 
-### 2. Prepare the local Secret
+### 2. Create the local Secret
 
-The original [worker](https://github.com/dockersamples/example-voting-app/blob/main/worker/Program.cs) uses a fixed database credential. For this isolated demo, match the local password to the one used by the sample client in `OpenDbConnection`. Verify the [Result client](https://github.com/dockersamples/example-voting-app/blob/main/result/server.js) uses the same credential. Never reuse a personal or production password.
+Check that Git ignores `secret.yaml`. Keep your existing file if you already configured it.
 
 ```bash
 git check-ignore -v secret.yaml
@@ -59,36 +75,36 @@ git check-ignore -v secret.yaml
 nano secret.yaml
 ```
 
-Replace the password placeholder locally. If you already have a working `secret.yaml`, keep it. The example is a template. **Apply the files by name** so that the example cannot overwrite the live Secret.
+The lab uses `postgres` for the database and role. Replace the password placeholder locally with the demo value expected by the [sample worker’s connection string](https://github.com/dockersamples/example-voting-app/blob/main/worker/Program.cs). A different password can leave the worker waiting even when PostgreSQL accepts connections.
 
-### 3. Deploy the workloads
+Keep the demo credential isolated to this lab. Commit only the template. Apply files by name to avoid applying the template over your working Secret.
+
+### 3. Deploy the application
 
 ```bash
-kubectl apply -f configmap.yaml -f secret.yaml
-kubectl apply -f postgres-pvc.yaml
+kubectl apply -f namespace.yaml
+kubectl apply -f configmap.yaml -f secret.yaml -f postgres-pvc.yaml
 kubectl apply -f redis-svc.yaml -f postgres-svc.yaml
 kubectl apply -f redis.yaml -f postgres.yaml
-
 kubectl rollout status -n voting-app deployment/redis-deployment --timeout=180s
 kubectl rollout status -n voting-app deployment/db-deployment --timeout=180s
-kubectl exec -n voting-app deployment/db-deployment -- pg_isready -U postgres -d postgres
-
 kubectl apply -f worker.yaml
-kubectl rollout status -n voting-app deployment/worker-deployment --timeout=180s
-kubectl logs -n voting-app deployment/worker-deployment --tail=12
-
 kubectl apply -f vote-svc.yaml -f result-svc.yaml
 kubectl apply -f vote.yaml -f result.yaml
+kubectl rollout status -n voting-app deployment/worker-deployment --timeout=180s
 kubectl rollout status -n voting-app deployment/vote-deployment --timeout=180s
 kubectl rollout status -n voting-app deployment/result-deployment --timeout=180s
-kubectl get deployment,pods,service,pvc -n voting-app
+kubectl get deployments,pods,svc,pvc -n voting-app
+kubectl logs -n voting-app deployment/worker-deployment --tail=10
 ```
 
-Expect five Deployments, seven ready pods, four ClusterIP Services and a bound `postgres-pvc`. The claim can stay Pending until the database pod is scheduled. A worker that keeps printing `Waiting for db` needs [a connection check](TROUBLESHOOTING.md#worker-keeps-printing-waiting-for-db).
+Expect two ready replicas each for Vote and Result, one each for Worker, Redis and PostgreSQL, and a Bound `postgres-pvc`. Look for `Connected to db` in the worker logs. A successful rollout alone cannot confirm that the worker can write votes.
 
-### 4. Open the application
+</details>
 
-**Quick test.** Run each command in its own terminal and keep both running.
+### Open both pages
+
+Forward [vote-svc](vote-svc.yaml) and [result-svc](result-svc.yaml) in **separate terminals**. Keep both commands running.
 
 ```bash
 kubectl port-forward -n voting-app service/vote-svc 8080:80
@@ -98,38 +114,24 @@ kubectl port-forward -n voting-app service/vote-svc 8080:80
 kubectl port-forward -n voting-app service/result-svc 8081:80
 ```
 
-Open [Vote](http://localhost:8080/) and [Result](http://localhost:8081/). Each port-forward selects one pod. Use the next route to exercise session affinity across replicas.
-
-**Original Ingress lab.** The lab used the community `ingress-nginx` controller v1.15.1. [Kubernetes retired this controller in March 2026](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/). Keep the exercise local. For a new shared environment, choose a maintained controller and recheck its session affinity settings.
-
-On the original lab cluster with the controller already installed, check that the `nginx` class uses `k8s.io/ingress-nginx`. Add this line once to the hosts file on the machine running the browser.
-
-```text
-127.0.0.1 vote.voting.test result.voting.test
-```
-
-```bash
-kubectl get ingressclass nginx
-kubectl apply -f ingress.yaml
-kubectl get ingress -n voting-app
-kubectl port-forward -n ingress-nginx service/ingress-nginx-controller 8082:80
-```
-
-Open [Vote through Ingress](http://vote.voting.test:8082/) and [Result through Ingress](http://result.voting.test:8082/). Keep the forwarding terminal open. The host name selects the backend, so browsing to the bare port will not select either route.
+Open [Vote](http://localhost:8080/) and [Result](http://localhost:8081/). This route selects one pod per Service and bypasses Ingress.
 
 ## Verify the behavior
 
-1. Vote in one browser window. Keep Result open in a second window.
-2. Change your choice in the original Vote window. Watch Result update without refreshing.
-3. Compare the worker events with the stored rows. The same browser should update its existing vote when the voter cookie is preserved.
+Cast a vote, then run the checks below in another terminal. Change your vote in the same browser and repeat. Watch the live totals and compare the database rows.
 
 ```bash
-kubectl logs -n voting-app deployment/worker-deployment --tail=12
+kubectl logs -n voting-app deployment/worker-deployment --tail=10
 kubectl exec -n voting-app deployment/db-deployment -- \
   psql -U postgres -d postgres -c 'SELECT id, vote FROM votes ORDER BY id'
 ```
 
-**Persistence test.** This deliberately interrupts the single database instance. Use only the disposable lab. Stop voting, record the query above, then compare it with the query below after the restart.
+With the voter cookie intact, the same ID should now have the new choice.
+
+<details>
+<summary><strong>Test persistence by replacing the database pod</strong> · interrupts the local database</summary>
+
+Use a disposable lab. Stop voting and record the query result above. Restart the database Deployment while keeping the claim in place.
 
 ```bash
 kubectl get pods -n voting-app -l app=db
@@ -138,21 +140,43 @@ kubectl rollout status -n voting-app deployment/db-deployment --timeout=180s
 kubectl get pods -n voting-app -l app=db
 kubectl get pvc -n voting-app postgres-pvc
 kubectl exec -n voting-app deployment/db-deployment -- pg_isready -U postgres -d postgres
-kubectl exec -n voting-app deployment/db-deployment -- \
-  psql -U postgres -d postgres -c 'SELECT id, vote FROM votes ORDER BY id'
 ```
 
-Wait for PostgreSQL to accept connections before comparing rows. In the recorded run, the database pod name changed and the same voter ID and choice remained. The 1 GiB local volume protects against pod replacement. Deleting the claim, node or cluster can destroy this data.
+Once the database accepts connections, repeat the SQL query. Confirm a different pod name, the same bound volume and the same vote. The worker and Result may [restart during the outage](TROUBLESHOOTING.md#result-restarts-during-a-database-rollout). Check a fresh vote after recovery.
 
-## Design decisions and limits
+</details>
 
-- The sample clients expect the Service names `redis` and `db`. Vote reads `OPTION_A` and `OPTION_B` from `voting-config`. Its Redis host is fixed in the image. Injecting host variables alone cannot change that code.
-- Separate hosts preserve root-relative assets and the `/socket.io/` path. The original exercise proposed `/vote` and `/result` on a single host. The working lab uses host-based routing and cookie affinity.
-- The web probes check HTTP responses on `/`. Checking live updates separately caught a failure that an HTTP health check could miss.
-- PostgreSQL runs as one replica in a Deployment with a PVC. Redis is ephemeral. A database restart can also interrupt the worker and Result. This setup has no high-availability or zero-downtime guarantee.
+## Test Ingress
 
-For a shared deployment, first externalize the database credentials in all clients, use a maintained ingress implementation and test reconnect behavior.
+This optional path reproduces the original lab on a cluster with the community `ingress-nginx` controller already installed. [Kubernetes retired this controller in March 2026](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/). For a fresh lab, the port-forward steps above work without it.
 
-## Stop the demo
+<details>
+<summary><strong>Reproduce the host-based routing test</strong></summary>
 
-Press Ctrl+C in each forwarding terminal. This leaves the cluster and database in place. Remove the temporary hosts entry if you added it. Deleting this local cluster also removes its local storage.
+Check that the `nginx` class points to `k8s.io/ingress-nginx`.
+
+```bash
+kubectl get ingressclass nginx
+```
+
+Add this entry once to the hosts file on the browser machine.
+
+```text
+127.0.0.1 vote.voting.test result.voting.test
+```
+
+```bash
+kubectl apply -f ingress.yaml
+kubectl describe ingress voting-ingress -n voting-app
+kubectl port-forward -n ingress-nginx service/ingress-nginx-controller 8082:80
+```
+
+Open [Vote through Ingress](http://vote.voting.test:8082/) and [Result through Ingress](http://result.voting.test:8082/). Change a vote. Confirm that the totals update without a manual refresh. If polling requests return HTTP 400, inspect [session routing](TROUBLESHOOTING.md#results-page-is-blank-with-two-replicas).
+
+</details>
+
+## Lab limits and cleanup
+
+PostgreSQL has a single replica. The local volume survived a pod replacement, but deleting the claim, node or cluster can destroy its data. The sample clients also have fixed connection settings. A shared deployment would need configurable credentials, a maintained ingress controller and tested database recovery.
+
+Press Ctrl+C in the forwarding terminals and remove any temporary hosts entry. This leaves the cluster and its data in place.
