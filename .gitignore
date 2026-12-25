@@ -1,0 +1,5 @@
+secret.yaml
+.env
+.env.*
+*.log
+terminal-session.txt
